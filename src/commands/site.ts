@@ -91,6 +91,11 @@ export const siteCommand: Command = {
   async execute({ interaction }) {
     const sub = interaction.options.getSubcommand();
 
+    if (!interaction.guildId) {
+      await interaction.reply({ content: 'Cette commande doit être utilisée dans un serveur.', ephemeral: true });
+      return;
+    }
+
     if (sub === 'add') {
       const user = interaction.options.getUser('user', true);
       const urlInput = interaction.options.getString('url', true);
@@ -106,6 +111,7 @@ export const siteCommand: Command = {
       }
 
       const { site, created } = await sites.upsertSite({
+        guildId: interaction.guildId,
         userId: user.id,
         url,
         title,
@@ -131,7 +137,11 @@ export const siteCommand: Command = {
         return;
       }
 
-      const { removedCount } = await sites.removeSite(user.id, url ?? undefined);
+      const { removedCount } = await sites.removeSite({
+        guildId: interaction.guildId,
+        userId: user.id,
+        url: url ?? undefined
+      });
       await interaction.reply({
         content:
           removedCount > 0
@@ -150,7 +160,7 @@ export const siteCommand: Command = {
       const user = interaction.options.getUser('user');
 
       if (user) {
-        const list = await sites.getSites(user.id);
+        const list = await sites.getSites({ guildId: interaction.guildId, userId: user.id });
         await interaction.reply({
           content:
             list.length > 0
@@ -161,7 +171,7 @@ export const siteCommand: Command = {
         return;
       }
 
-      const all = await sites.listAll();
+      const all = await sites.listAll({ guildId: interaction.guildId });
       if (all.length === 0) {
         await interaction.reply({ content: 'Aucun site enregistré pour le moment.' });
         return;

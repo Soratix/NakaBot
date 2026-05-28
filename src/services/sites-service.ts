@@ -1,4 +1,5 @@
-import { JsonStore } from './json-store.js';
+import { getPool } from './mysql.js';
+import type { ResultSetHeader, RowDataPacket } from 'mysql2/promise';
 
 export type MemberSite = {
   url: string;
@@ -7,59 +8,30 @@ export type MemberSite = {
   updatedByUserId: string;
 };
 
-type SitesDbV1 = {
-  sitesByUserId: Record<string, (MemberSite & { userId: string })>;
+type SiteIdRow = RowDataPacket & { id: number };
+type MemberSiteRow = RowDataPacket & {
+  url: string;
+  title: string | null;
+  updated_at: Date;
+  updated_by_user_id: string;
 };
-
-type SitesDb = {
-  sitesByUserId: Record<string, MemberSite[]>;
+type MemberSiteAllRow = RowDataPacket & {
+  user_id: string;
+  url: string;
+  title: string | null;
+  updated_at: Date;
+  updated_by_user_id: string;
 };
 
 export class SitesService {
-  private store = new JsonStore<SitesDb>('data/sites.json', { sitesByUserId: {} });
-
-  private async readDbMigrated(): Promise<SitesDb> {
-    const raw = (await this.store.read()) as unknown;
-
-    if (
-      raw &&
-      typeof raw === 'object' &&
-      'sitesByUserId' in raw &&
-      raw.sitesByUserId &&
-      typeof raw.sitesByUserId === 'object' &&
-      !Array.isArray(raw.sitesByUserId)
-    ) {
-      const v = raw as SitesDb | SitesDbV1;
-      const firstVal = Object.values((v as any).sitesByUserId)[0];
-      // v2: arrays per user
-      if (Array.isArray(firstVal) || firstVal === undefined) return v as SitesDb;
-
-      // v1: single site object per user -> migrate to array per user
-      const v1 = v as SitesDbV1;
-      const migrated: SitesDb = {
-        sitesByUserId: Object.fromEntries(
-          Object.entries(v1.sitesByUserId).map(([userId, site]) => {
-            const { userId: _ignored, ...rest } = site;
-            return [userId, [rest]];
-          })
-        )
-      };
-      await this.store.write(migrated);
-      return migrated;
-    }
-
-    return { sitesByUserId: {} };
-  }
-
   async upsertSite(input: {
+    guildId: string;
     userId: string;
     url: string;
     title?: string;
     updatedByUserId: string;
   }): Promise<{ site: MemberSite; created: boolean }> {
-    const db = await this.readDbMigrated();
-    const list = db.sitesByUserId[input.userId] ?? [];
-
+    const pool = getPool();
     const site: MemberSite = {
       url: input.url,
       title: input.title,
@@ -67,49 +39,124 @@ export class SitesService {
       updatedByUserId: input.updatedByUserId
     };
 
-    const existingIdx = list.findIndex((s) => s.url === input.url);
-    const created = existingIdx === -1;
-    if (created) {
-      list.push(site);
+    // Check existence (created vs updated)
+    const [rows] = await pool.execute<SiteIdRow[]>(
+      `
+        SELECT id
+        FROM member_sites
+        WHERE guild_id = ? AND user_id = ? AND url = ?
+        LIMIT 1
+      `,
+      [input.guildId, input.userId, input.url]
+    );
+    const exists = rows.length > 0;
+    const created = !exists;
+
+    if (!exists) {
+      await pool.execute(
+        `
+          INSERT INTO member_sites (
+            guild_id, user_id, url, title, updated_at, updated_by_user_id
+          ) VALUES (?, ?, ?, ?, ?, ?)
+        `,
+        [
+          input.guildId,
+          input.userId,
+          input.url,
+          input.title ?? null,
+          new Date(),
+          input.updatedByUserId
+        ]
+      );
     } else {
-      list[existingIdx] = site;
+      await pool.execute(
+        `
+          UPDATE member_sites
+          SET title = ?, updated_at = ?, updated_by_user_id = ?
+          WHERE guild_id = ? AND user_id = ? AND url = ?
+        `,
+        [
+          input.title ?? null,
+          new Date(),
+          input.updatedByUserId,
+          input.guildId,
+          input.userId,
+          input.url
+        ]
+      );
     }
 
-    db.sitesByUserId[input.userId] = list;
-    await this.store.write(db);
     return { site, created };
   }
 
-  async removeSite(userId: string, url?: string): Promise<{ removedCount: number }> {
-    const db = await this.readDbMigrated();
-    const list = db.sitesByUserId[userId] ?? [];
-
-    if (!url) {
-      const removedCount = list.length;
-      if (removedCount === 0) return { removedCount: 0 };
-      delete db.sitesByUserId[userId];
-      await this.store.write(db);
+  async removeSite(input: {
+    guildId: string;
+    userId: string;
+    url?: string;
+  }): Promise<{ removedCount: number }> {
+    const pool = getPool();
+    if (!input.url) {
+      const [res] = await pool.execute<ResultSetHeader>(
+        `DELETE FROM member_sites WHERE guild_id = ? AND user_id = ?`,
+        [input.guildId, input.userId]
+      );
+      const removedCount = res.affectedRows ?? 0;
       return { removedCount };
     }
 
-    const next = list.filter((s) => s.url !== url);
-    const removedCount = list.length - next.length;
-    if (removedCount === 0) return { removedCount: 0 };
-
-    if (next.length === 0) delete db.sitesByUserId[userId];
-    else db.sitesByUserId[userId] = next;
-    await this.store.write(db);
+    const [res] = await pool.execute<ResultSetHeader>(
+      `DELETE FROM member_sites WHERE guild_id = ? AND user_id = ? AND url = ?`,
+      [input.guildId, input.userId, input.url]
+    );
+    const removedCount = res.affectedRows ?? 0;
     return { removedCount };
   }
 
-  async getSites(userId: string): Promise<MemberSite[]> {
-    const db = await this.readDbMigrated();
-    return db.sitesByUserId[userId] ?? [];
+  async getSites(input: { guildId: string; userId: string }): Promise<MemberSite[]> {
+    const pool = getPool();
+    const [rows] = await pool.execute<MemberSiteRow[]>(
+      `
+        SELECT url, title, updated_at, updated_by_user_id
+        FROM member_sites
+        WHERE guild_id = ? AND user_id = ?
+        ORDER BY updated_at DESC
+      `,
+      [input.guildId, input.userId]
+    );
+
+    return rows.map((r) => ({
+      url: r.url,
+      title: r.title ?? undefined,
+      updatedAtIso: r.updated_at.toISOString(),
+      updatedByUserId: r.updated_by_user_id
+    }));
   }
 
-  async listAll(): Promise<Array<{ userId: string; sites: MemberSite[] }>> {
-    const db = await this.readDbMigrated();
-    return Object.entries(db.sitesByUserId).map(([userId, sites]) => ({ userId, sites }));
+  async listAll(input: { guildId: string }): Promise<Array<{ userId: string; sites: MemberSite[] }>> {
+    const pool = getPool();
+    const [rows] = await pool.execute<MemberSiteAllRow[]>(
+      `
+        SELECT user_id, url, title, updated_at, updated_by_user_id
+        FROM member_sites
+        WHERE guild_id = ?
+        ORDER BY user_id ASC, updated_at DESC
+      `,
+      [input.guildId]
+    );
+
+    const byUser = new Map<string, MemberSite[]>();
+    for (const r of rows) {
+      const list = byUser.get(r.user_id) ?? [];
+      list.push({
+        url: r.url,
+        title: r.title ?? undefined,
+        updatedAtIso: r.updated_at.toISOString(),
+        updatedByUserId: r.updated_by_user_id
+      });
+      byUser.set(r.user_id, list);
+    }
+
+    return [...byUser.entries()].map(([userId, sites]) => ({ userId, sites }));
   }
 }
 

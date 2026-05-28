@@ -11,7 +11,8 @@
   },
   "dependencies": {
     "discord.js": "^14.22.1",
-    "dotenv": "^16.6.1"
+    "dotenv": "^16.6.1",
+    "mysql2": "^3.14.3"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
